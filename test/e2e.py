@@ -2,8 +2,8 @@
 """LiveGen demo end-to-end: headless Chrome loads index.html, runs the
 built-in sample (drawn image + synthesized voice, no permissions needed)
 and checks the JPG live photo byte-for-byte: FFD8 header, XMP
-MicroVideo markers, and an embedded MP4 that starts exactly at
-filesize - MicroVideoOffset. The file is also dumped to
+GCamera:MotionPhoto markers, and an embedded MP4 whose length in
+the Container directory matches the file tail exactly. The file is also dumped to
 test/sample-livephoto.jpg for offline ffprobe/PIL verification."""
 import base64, json, os, random, subprocess, sys, time
 import urllib.request
@@ -61,8 +61,8 @@ try:
     assert isinstance(lp, dict) and lp.get("ok"), lp
     assert lp.get("headHex") == "ffd8", lp                      # JPEG SOI
     assert lp.get("type") == "image/jpeg", lp
-    assert lp.get("hasXmp") is True, lp                         # MicroVideo XMP present
-    assert lp.get("parsedOffset") == lp.get("mp4Size"), lp      # offset == embedded clip length
+    assert lp.get("hasXmp") is True, lp                         # MotionPhoto XMP present
+    assert lp.get("parsedOffset") == lp.get("mp4Size"), lp      # Container length == embedded clip length
     assert lp.get("mp4Ftyp") == "ftyp", lp                      # clip really is an MP4
     assert lp.get("jpegSize", 0) > 20000 and lp.get("mp4Size", 0) > 8000, lp
     assert lp.get("size") == lp.get("jpegSize", 0) + lp.get("mp4Size", 0) + (lp.get("size", 0) - lp.get("jpegSize", 0) - lp.get("mp4Size", 0)), lp

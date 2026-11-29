@@ -19,12 +19,12 @@
 //      through createMediaElementSource with three modes:
 //      "voice" (bed muted), "mix" (bed at 0.55 under the voice),
 //      "bed" (bed only, voice muted).
-//   3. A live photo is the Google Motion Photo format: a normal JPEG
-//      (full-res cover, quality 0.92) with an XMP APP1 segment that
-//      carries GCamera MicroVideo markers + a Container directory,
-//      and the MP4 bytes appended after the JPEG data. Any plain
-//      viewer sees a photo; Google Photos / Android galleries (and
-//      social apps that accept live photos) play the embedded clip.
+//   3. A live photo is an Android Motion Photo in the full CapCut
+//      (剪映) export layout — see ./motion-photo.js, a faithful port
+//      of the production packager: EXIF (oplus JSON in UserComment)
+//      + GCamera/OpCamera/Container XMP + MPF segment + a normalized
+//      MP4 glued after the JPEG's EOI. Any plain viewer sees a
+//      photo; Android galleries and Weibo play the embedded clip.
 //      It is NOT a GIF and NOT the Apple HEIC+MOV pair format.
 //   4. Bitrate tiers by size (near-static picture, voice-led):
 //      live 480x640 @ 700k, hd 720x960 @ 1.6M, uhd 1080x1440 @ 3M,
@@ -300,69 +300,26 @@ export async function exportVideo({ scene, voice, bed = null, size = 'live', onP
 }
 
 // ------------------------------------------------------- live photo
-// A JPG live photo (Google Motion Photo): JPEG cover + XMP markers
-// + the MP4 clip appended after the JPEG data. The video offset in
-// the XMP counts from the END of the file (MicroVideoOffset), and
-// the Container directory repeats it as the MotionPhoto item length.
+// Packaging lives in ./motion-photo.js — a faithful port of
+// DanciYa's production packager (web-76), byte-aligned with real
+// CapCut (剪映) live-photo exports: EXIF with the oplus JSON in
+// UserComment, GCamera+OpCamera+Container XMP after the EXIF, an
+// MPF segment, and a normalized MP4 (canonical isom ftyp +
+// injected udta/meta) glued after the EOI. A naive MicroVideo-only
+// XMP file plays on Weibo but no Android gallery recognizes it —
+// see motion-photo.js for the full layout. Do not simplify.
 
-function motionXmp(mp4Length) {
-  return `<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="LiveGen">
- <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-  <rdf:Description rdf:about=""
-    xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
-    xmlns:Container="http://ns.google.com/photos/1.0/container/"
-    xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
-    GCamera:MicroVideo="1"
-    GCamera:MicroVideoVersion="1"
-    GCamera:MicroVideoOffset="${mp4Length}"
-    GCamera:MicroVideoPresentationTimestampUs="0">
-   <Container:Directory>
-    <rdf:Seq>
-     <rdf:li rdf:parseType="Resource">
-      <Item:Mime>image/jpeg</Item:Mime>
-      <Item:Semantic>Primary</Item:Semantic>
-      <Item:Length>0</Item:Length>
-      <Item:Padding>0</Item:Padding>
-     </rdf:li>
-     <rdf:li rdf:parseType="Resource">
-      <Item:Mime>video/mp4</Item:Mime>
-      <Item:Semantic>MotionPhoto</Item:Semantic>
-      <Item:Length>${mp4Length}</Item:Length>
-      <Item:Padding>0</Item:Padding>
-     </rdf:li>
-    </rdf:Seq>
-   </Container:Directory>
-  </rdf:Description>
- </rdf:RDF>
-</x:xmpmeta>`;
-}
-
-// assembleMotionPhoto(jpegBlob, mp4Blob) -> Blob(image/jpeg)
-// Inserts the XMP as an APP1 segment right after the JPEG SOI and
-// appends the MP4 bytes untouched.
-export async function assembleMotionPhoto(jpegBlob, mp4Blob) {
-  const jpg = new Uint8Array(await jpegBlob.arrayBuffer());
-  const mp4 = new Uint8Array(await mp4Blob.arrayBuffer());
-  if (jpg[0] !== 0xff || jpg[1] !== 0xd8) { const e = new Error('cover is not a JPEG'); e.reason = 'not-jpeg'; throw e; }
-  const enc = new TextEncoder();
-  const ns = enc.encode('http://ns.adobe.com/xap/1.0/\0');
-  const xmp = enc.encode(motionXmp(mp4.length));
-  const segLen = 2 + ns.length + xmp.length; // length field includes itself
-  if (segLen > 65535) { const e = new Error('XMP segment too large'); e.reason = 'xmp-large'; throw e; }
-  const app1 = new Uint8Array(2 + segLen);
-  app1[0] = 0xff; app1[1] = 0xe1;
-  app1[2] = (segLen >> 8) & 0xff; app1[3] = segLen & 0xff;
-  app1.set(ns, 4); app1.set(xmp, 4 + ns.length);
-  return new Blob([jpg.subarray(0, 2), app1, jpg.subarray(2), mp4], { type: 'image/jpeg' });
-}
+import { buildMotionPhoto } from './motion-photo.js';
+export { buildMotionPhoto };
 
 // parseLivePhoto(blob) -> { jpeg: Blob, mp4: Blob|null, offset }
-// Inverse of assembleMotionPhoto — used by the demo to preview the
-// embedded clip and by tests to verify the file byte-for-byte.
+// Reads the MotionPhoto item length back out of the XMP (the
+// OpCamera VideoLength mirrors it) — used by the demo to preview
+// the embedded clip and by tests to verify the file byte-for-byte.
 export async function parseLivePhoto(blob) {
   const buf = new Uint8Array(await blob.arrayBuffer());
   const head = new TextDecoder('latin1').decode(buf.subarray(0, Math.min(buf.length, 128 * 1024)));
-  const m = head.match(/MicroVideoOffset="(\d+)"/);
+  const m = head.match(/Item:Semantic="MotionPhoto" Item:Length="(\d+)"/) || head.match(/OpCamera:VideoLength="(\d+)"/);
   if (!m) return { jpeg: blob, mp4: null, offset: 0 };
   const offset = parseInt(m[1], 10);
   const start = buf.length - offset;
@@ -390,8 +347,9 @@ export async function exportLivePhoto({ scene, voice, bed = null, size = 'hd', o
   scene.paint(cv.getContext('2d'), 0, out.peaks);
   const jpeg = await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.92));
   if (!jpeg) { const e = new Error('cover render failed'); e.reason = 'cover'; throw e; }
-  const blob = await assembleMotionPhoto(jpeg, out.blob);
-  return { blob, type: 'image/jpeg', duration: out.duration, jpegSize: jpeg.size, mp4Size: out.blob.size };
+  const packed = buildMotionPhoto(await jpeg.arrayBuffer(), await out.blob.arrayBuffer());
+  const blob = new Blob([packed.bytes], { type: 'image/jpeg' });
+  return { blob, type: 'image/jpeg', duration: out.duration, jpegSize: packed.primaryLen, mp4Size: packed.videoLen };
 }
 
 // --------------------------------------------------------------- helpers

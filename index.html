@@ -86,7 +86,7 @@
   </div>
 
   <p class="hint">实现要点：帧函数 paint(t) 纯函数化 · Canvas.captureStream + WebAudio 混音 · MediaRecorder 分档码率 ·
-  实况照片 = JPEG 封面 + XMP（GCamera MicroVideo）标记 + MP4 字节拼在文件尾 ·
+  实况照片 = JPEG 封面 + EXIF（oplus 标记）+ XMP（GCamera/OpCamera）+ MPF 段 + 规范化 MP4 拼在文件尾（剪映同款布局）·
   成品自检（音量/时长/体积）不合格不算成功 · 本地录不了时才走服务器兜底（本 Demo 未含服务器部分，README 有协议说明）。</p>
 </div>
 
@@ -237,7 +237,7 @@ window.__livegen = {
         : '';
       return { ok: true, kind, size: out.blob.size, type: out.blob.type,
                headHex: buf[0].toString(16).padStart(2, '0') + buf[1].toString(16).padStart(2, '0'),
-               hasXmp: new TextDecoder('latin1').decode(buf.subarray(0, 65536)).includes('MicroVideo'),
+               hasXmp: new TextDecoder('latin1').decode(buf.subarray(0, 65536)).includes('GCamera:MotionPhoto'),
                jpegSize: out.jpegSize, mp4Size: out.mp4Size,
                parsedOffset: parts.offset, mp4Ftyp: mp4Head, duration: out.duration };
     }
