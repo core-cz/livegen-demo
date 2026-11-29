@@ -1,5 +1,6 @@
-// livegen.js — image (+ voice) -> animated GIF / short video,
-// generated 100% in the browser. No uploads, no server, no deps.
+// livegen.js — image (+ voice) -> JPG live photo (Motion Photo)
+// or short video, generated 100% in the browser.
+// No uploads, no server, no deps.
 //
 // The technique, distilled from DanciYa's production "图片说 / 实况"
 // feature (running on ciyaa.cc since 2026-11):
@@ -8,8 +9,9 @@
 //      a function of normalized progress t01 in [0,1]: background
 //      cover-crop with a slow Ken Burns push-in, legibility scrims,
 //      caption, waveform revealed by progress. A still export is
-//      paint(0); a video is paint(t) sampled by a recorder; a GIF is
-//      paint(t) sampled by an encoder. Design once, export anywhere.
+//      paint(0); a video is paint(t) sampled by a recorder; a live
+//      photo is paint(0) as the JPEG cover + the video embedded in
+//      that same JPEG file. Design once, export anywhere.
 //   2. Video = canvas.captureStream(30) video track + a WebAudio
 //      MediaStreamDestination audio track, muxed by MediaRecorder.
 //      Voice is an AudioBuffer started in sync with the recorder;
@@ -17,21 +19,35 @@
 //      through createMediaElementSource with three modes:
 //      "voice" (bed muted), "mix" (bed at 0.55 under the voice),
 //      "bed" (bed only, voice muted).
-//   3. One bitrate tier everywhere: 700 kbps video / 64 kbps audio.
-//      The picture is near-static, so this is plenty — a 3 s piece
-//      lands around 30–120 KB and opens instantly in chat apps.
-//   4. The render SELF-CHECKS before it may call itself a success:
+//   3. A live photo is the Google Motion Photo format: a normal JPEG
+//      (full-res cover, quality 0.92) with an XMP APP1 segment that
+//      carries GCamera MicroVideo markers + a Container directory,
+//      and the MP4 bytes appended after the JPEG data. Any plain
+//      viewer sees a photo; Google Photos / Android galleries (and
+//      social apps that accept live photos) play the embedded clip.
+//      It is NOT a GIF and NOT the Apple HEIC+MOV pair format.
+//   4. Bitrate tiers by size (near-static picture, voice-led):
+//      live 480x640 @ 700k, hd 720x960 @ 1.6M, uhd 1080x1440 @ 3M,
+//      audio 64k throughout. The live-photo cover is always rendered
+//      at full design resolution (1080x1440) regardless of tier, so
+//      the still is sharp even when the clip is small.
+//   5. The render SELF-CHECKS before it may call itself a success:
 //      analyser-measured peak RMS, recorded wall time vs. expected
 //      duration, and a minimum blob size. A failed check throws —
 //      callers fall back (server render, retry, honest error)
 //      instead of shipping a silent/broken file.
-//   5. MIME is negotiated, never assumed: MP4 (Safari) first, then
-//      WebM/VP9, then plain WebM (Chrome/Firefox).
+//   6. MIME is negotiated, never assumed: MP4 (Safari) first, then
+//      WebM/VP9, then plain WebM (Chrome/Firefox). A live photo
+//      REQUIRES an MP4-container clip; when the browser can only
+//      produce WebM, exportLivePhoto throws reason 'need-mp4'
+//      instead of assembling a file players would reject.
 
-import { encodeGif } from './gif-encoder.js';
-
-export const BITRATE = { video: 700_000, audio: 64_000 };
-export const SIZES = { live: [480, 640], hd: [720, 960] }; // short pieces: 480 wide
+export const SIZES = { live: [480, 640], hd: [720, 960], uhd: [1080, 1440] };
+export const BITRATE = { // per size tier
+  live: { video: 700_000, audio: 64_000 },
+  hd: { video: 1_600_000, audio: 64_000 },
+  uhd: { video: 3_000_000, audio: 64_000 },
+};
 export const DESIGN = { w: 1080, h: 1440 };                 // paint() design space
 
 const MIME_CANDIDATES = [
@@ -222,8 +238,9 @@ export async function exportVideo({ scene, voice, bed = null, size = 'live', onP
     ...dest.stream.getAudioTracks(),
   ]);
   const mime = pickMime();
+  const tier = BITRATE[size] || BITRATE.live;
   const rec = new MediaRecorder(stream, mime
-    ? { mimeType: mime, videoBitsPerSecond: BITRATE.video, audioBitsPerSecond: BITRATE.audio }
+    ? { mimeType: mime, videoBitsPerSecond: tier.video, audioBitsPerSecond: tier.audio }
     : undefined);
   const chunks = [];
   rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
@@ -282,29 +299,99 @@ export async function exportVideo({ scene, voice, bed = null, size = 'live', onP
   return { blob, type, duration: dur, peaks };
 }
 
-// exportGif({ scene, duration, fps, size, peaks, onProgress }) -> Blob
-// Same frame function, sampled offline. No audio (GIF has none) —
-// duration defaults to the voice length when peaks come from a voice.
-export async function exportGif({ scene, duration = 3, fps = 12, size = 'live', peaks = null, onProgress = null }) {
-  const [vw, vh] = SIZES[size] || SIZES.live;
-  const cv = document.createElement('canvas');
-  cv.width = vw; cv.height = vh;
-  const ctx2 = cv.getContext('2d');
-  const total = Math.max(2, Math.round(duration * fps));
-  const frames = [];
-  for (let i = 0; i < total; i++) {
-    const t01 = total === 1 ? 1 : i / (total - 1);
-    ctx2.save();
-    ctx2.setTransform(vw / DESIGN.w, 0, 0, vh / DESIGN.h, 0, 0);
-    // a video background must be seeked by the caller between frames;
-    // for stills this paints the Ken Burns sweep directly.
-    scene.paint(ctx2, t01, peaks);
-    ctx2.restore();
-    frames.push(ctx2.getImageData(0, 0, vw, vh).data);
-    if (onProgress) onProgress(Math.round(((i + 1) / total) * 100));
-    await new Promise((r) => setTimeout(r, 0)); // keep the page responsive
+// ------------------------------------------------------- live photo
+// A JPG live photo (Google Motion Photo): JPEG cover + XMP markers
+// + the MP4 clip appended after the JPEG data. The video offset in
+// the XMP counts from the END of the file (MicroVideoOffset), and
+// the Container directory repeats it as the MotionPhoto item length.
+
+function motionXmp(mp4Length) {
+  return `<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="LiveGen">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+    xmlns:Container="http://ns.google.com/photos/1.0/container/"
+    xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+    GCamera:MicroVideo="1"
+    GCamera:MicroVideoVersion="1"
+    GCamera:MicroVideoOffset="${mp4Length}"
+    GCamera:MicroVideoPresentationTimestampUs="0">
+   <Container:Directory>
+    <rdf:Seq>
+     <rdf:li rdf:parseType="Resource">
+      <Item:Mime>image/jpeg</Item:Mime>
+      <Item:Semantic>Primary</Item:Semantic>
+      <Item:Length>0</Item:Length>
+      <Item:Padding>0</Item:Padding>
+     </rdf:li>
+     <rdf:li rdf:parseType="Resource">
+      <Item:Mime>video/mp4</Item:Mime>
+      <Item:Semantic>MotionPhoto</Item:Semantic>
+      <Item:Length>${mp4Length}</Item:Length>
+      <Item:Padding>0</Item:Padding>
+     </rdf:li>
+    </rdf:Seq>
+   </Container:Directory>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>`;
+}
+
+// assembleMotionPhoto(jpegBlob, mp4Blob) -> Blob(image/jpeg)
+// Inserts the XMP as an APP1 segment right after the JPEG SOI and
+// appends the MP4 bytes untouched.
+export async function assembleMotionPhoto(jpegBlob, mp4Blob) {
+  const jpg = new Uint8Array(await jpegBlob.arrayBuffer());
+  const mp4 = new Uint8Array(await mp4Blob.arrayBuffer());
+  if (jpg[0] !== 0xff || jpg[1] !== 0xd8) { const e = new Error('cover is not a JPEG'); e.reason = 'not-jpeg'; throw e; }
+  const enc = new TextEncoder();
+  const ns = enc.encode('http://ns.adobe.com/xap/1.0/\0');
+  const xmp = enc.encode(motionXmp(mp4.length));
+  const segLen = 2 + ns.length + xmp.length; // length field includes itself
+  if (segLen > 65535) { const e = new Error('XMP segment too large'); e.reason = 'xmp-large'; throw e; }
+  const app1 = new Uint8Array(2 + segLen);
+  app1[0] = 0xff; app1[1] = 0xe1;
+  app1[2] = (segLen >> 8) & 0xff; app1[3] = segLen & 0xff;
+  app1.set(ns, 4); app1.set(xmp, 4 + ns.length);
+  return new Blob([jpg.subarray(0, 2), app1, jpg.subarray(2), mp4], { type: 'image/jpeg' });
+}
+
+// parseLivePhoto(blob) -> { jpeg: Blob, mp4: Blob|null, offset }
+// Inverse of assembleMotionPhoto — used by the demo to preview the
+// embedded clip and by tests to verify the file byte-for-byte.
+export async function parseLivePhoto(blob) {
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  const head = new TextDecoder('latin1').decode(buf.subarray(0, Math.min(buf.length, 128 * 1024)));
+  const m = head.match(/MicroVideoOffset="(\d+)"/);
+  if (!m) return { jpeg: blob, mp4: null, offset: 0 };
+  const offset = parseInt(m[1], 10);
+  const start = buf.length - offset;
+  return {
+    jpeg: new Blob([buf.subarray(0, start)], { type: 'image/jpeg' }),
+    mp4: offset > 0 ? new Blob([buf.subarray(start)], { type: 'video/mp4' }) : null,
+    offset,
+  };
+}
+
+// exportLivePhoto({ scene, voice, bed, size, onProgress, audioCtx })
+//   -> { blob, type:'image/jpeg', duration, jpegSize, mp4Size }
+// Renders the clip with exportVideo (MP4 container required), paints
+// the cover at FULL design resolution (1080x1440, JPEG q0.92) so the
+// still stays sharp, then assembles the Motion Photo file.
+export async function exportLivePhoto({ scene, voice, bed = null, size = 'hd', onProgress = null, audioCtx = null }) {
+  const out = await exportVideo({ scene, voice, bed, size, onProgress, audioCtx });
+  const container = (out.blob.type || out.type || '');
+  if (!container.includes('mp4')) {
+    const e = new Error(`live photo needs an MP4 clip, this browser produced ${container || 'unknown'} — use the video export or a server render instead`);
+    e.reason = 'need-mp4'; throw e;
   }
-  return encodeGif(frames, vw, vh, { delays: Math.round(100 / fps), loop: 0 });
+  const cv = document.createElement('canvas');
+  cv.width = DESIGN.w; cv.height = DESIGN.h;
+  scene.paint(cv.getContext('2d'), 0, out.peaks);
+  const jpeg = await new Promise((res) => cv.toBlob(res, 'image/jpeg', 0.92));
+  if (!jpeg) { const e = new Error('cover render failed'); e.reason = 'cover'; throw e; }
+  const blob = await assembleMotionPhoto(jpeg, out.blob);
+  return { blob, type: 'image/jpeg', duration: out.duration, jpegSize: jpeg.size, mp4Size: out.blob.size };
 }
 
 // --------------------------------------------------------------- helpers

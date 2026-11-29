@@ -32,7 +32,8 @@
 <div class="wrap">
   <h1>🎬 LiveGen Demo</h1>
   <p class="sub">把一张<strong>图片</strong>（或一段视频）加上一段<strong>声音</strong>，在浏览器里<strong>本地</strong>生成
-  「能动、能出声」的实况短片，或一张动图 GIF —— 素材不上传服务器。
+  一张 <strong>JPG 实况照片</strong>（Motion Photo：表面是 JPG 图片、内嵌一段带声 MP4，相册和支持实况的平台点开会动会出声），
+  或一条独立的短视频 —— 素材不上传服务器。
   这是单词芽「图片说 / 实况」在生产环境跑了一年多的同款技术，抽成独立 Demo 供其他软件借鉴。
   核心库在 <code>src/livegen.js</code>（零依赖），原理与最佳实践见 README。</p>
 
@@ -70,24 +71,27 @@
   <div class="card">
     <h2>3 · 生成</h2>
     <div class="row">
+      <button class="primary" id="gen-live">📸 生成 JPG 实况照片</button>
       <button class="primary" id="gen-video">🎬 生成视频（带声音）</button>
-      <button class="primary" id="gen-gif">🎞 生成动图 GIF（无声）</button>
       <select id="size">
-        <option value="live" selected>实况档 480×640</option>
-        <option value="hd">高清档 720×960</option>
+        <option value="live">实况档 480×640 · 700k</option>
+        <option value="hd" selected>高清档 720×960 · 1.6M</option>
+        <option value="uhd">超清档 1080×1440 · 3M</option>
       </select>
     </div>
+    <p class="hint">实况照片的封面图始终按 1080×1440 全分辨率出图（JPEG 质量 0.92），档位只影响内嵌视频的尺寸与码率，静态图不会糊。</p>
     <div id="status"></div>
     <div id="result"></div>
     <div id="meta"></div>
   </div>
 
-  <p class="hint">实现要点：帧函数 paint(t) 纯函数化 · Canvas.captureStream + WebAudio 混音 · MediaRecorder 700k/64k 码率档 ·
+  <p class="hint">实现要点：帧函数 paint(t) 纯函数化 · Canvas.captureStream + WebAudio 混音 · MediaRecorder 分档码率 ·
+  实况照片 = JPEG 封面 + XMP（GCamera MicroVideo）标记 + MP4 字节拼在文件尾 ·
   成品自检（音量/时长/体积）不合格不算成功 · 本地录不了时才走服务器兜底（本 Demo 未含服务器部分，README 有协议说明）。</p>
 </div>
 
 <script type="module">
-import { createScene, exportVideo, exportGif, computePeaks,
+import { createScene, exportVideo, exportLivePhoto, parseLivePhoto,
          loadImageFile, loadVideoFile, decodeAudioFile, recordMic, synthDemoVoice } from './src/livegen.js';
 
 const $ = (id) => document.getElementById(id);
@@ -109,13 +113,27 @@ function showResult(blob, kind, extra) {
     v.src = url; v.controls = true; v.loop = true; v.autoplay = true; v.muted = false;
     box.appendChild(v);
   } else {
+    // livephoto: browsers render the JPEG cover; the clip rides inside.
     const img = document.createElement('img');
-    img.src = url; img.alt = 'generated gif';
+    img.src = url; img.alt = 'live photo (jpg with embedded video)';
     box.appendChild(img);
+    const play = document.createElement('button');
+    play.textContent = '▶ 播放内嵌的实况视频';
+    play.style.marginTop = '10px';
+    play.addEventListener('click', async () => {
+      const parts = await parseLivePhoto(blob);
+      if (!parts.mp4) { setStatus('这个文件里没有解析出内嵌视频'); return; }
+      const v = document.createElement('video');
+      v.src = URL.createObjectURL(parts.mp4);
+      v.controls = true; v.loop = true; v.autoplay = true;
+      play.replaceWith(v);
+    });
+    box.appendChild(document.createElement('br'));
+    box.appendChild(play);
   }
   const a = document.createElement('a');
   a.href = url; a.className = 'dl';
-  a.download = kind === 'video' ? 'livegen.mp4' : 'livegen.gif';
+  a.download = kind === 'video' ? 'livegen.mp4' : 'livegen-livephoto.jpg';
   if (kind === 'video' && blob.type.includes('webm')) a.download = 'livegen.webm';
   a.textContent = '⬇ 下载成品';
   box.appendChild(a);
@@ -179,36 +197,49 @@ async function runVideo() {
       onProgress: (p) => setStatus(`生成视频中… ${p}%`) });
     setStatus('✅ 视频生成完成（本地生成，未上传）');
     showResult(out.blob, 'video',
-      `类型 ${out.blob.type} · 大小 ${(out.blob.size / 1024).toFixed(0)} KB · 时长 ${out.duration.toFixed(1)} 秒 · 码率档 700k/64k`);
+      `类型 ${out.blob.type} · 大小 ${(out.blob.size / 1024).toFixed(0)} KB · 时长 ${out.duration.toFixed(1)} 秒 · 档位 ${$('size').value}`);
     return out;
   } catch (e) {
     setStatus(`❌ 生成失败：${e.message}（reason=${e.reason || 'unknown'}）— 生产环境此时会走服务器兜底`);
     throw e;
   }
 }
-async function runGif() {
-  setStatus('生成动图中… 0%');
-  const dur = voice ? voice.duration : 3;
-  const peaks = voice ? computePeaks(voice) : null;
-  const blob = await exportGif({ scene: scene(), duration: dur, fps: 12, size: $('size').value, peaks,
-    onProgress: (p) => setStatus(`生成动图中… ${p}%`) });
-  setStatus('✅ 动图生成完成（本地生成，未上传）');
-  showResult(blob, 'gif', `类型 image/gif · 大小 ${(blob.size / 1024).toFixed(0)} KB · 时长 ${dur.toFixed(1)} 秒 · 12fps`);
-  return blob;
+async function runLivePhoto() {
+  if (!voice) { setStatus('先选一段声音（或点「用示例音调」）'); return; }
+  setStatus('生成实况照片中… 0%');
+  try {
+    const bed = media && media.kind === 'video' ? { el: media.el, mode: $('bedmode').value } : null;
+    const out = await exportLivePhoto({ scene: scene(), voice, bed, size: $('size').value, audioCtx: ac,
+      onProgress: (p) => setStatus(`生成实况照片中… ${p}%`) });
+    setStatus('✅ JPG 实况照片生成完成（本地生成，未上传）— 下载后用支持实况的相册/平台打开会动');
+    showResult(out.blob, 'livephoto',
+      `类型 image/jpeg（Motion Photo）· 总大小 ${(out.blob.size / 1024).toFixed(0)} KB = 封面 JPG ${(out.jpegSize / 1024).toFixed(0)} KB（1080×1440）+ 内嵌 MP4 ${(out.mp4Size / 1024).toFixed(0)} KB · 时长 ${out.duration.toFixed(1)} 秒`);
+    return out;
+  } catch (e) {
+    setStatus(`❌ 生成失败：${e.message}（reason=${e.reason || 'unknown'}）`);
+    throw e;
+  }
 }
 $('gen-video').addEventListener('click', () => runVideo().catch(() => {}));
-$('gen-gif').addEventListener('click', () => runGif().catch(() => {}));
+$('gen-live').addEventListener('click', () => runLivePhoto().catch(() => {}));
 
 // Hooks for automated end-to-end checks (and for embedders to try).
 window.__livegen = {
   async sample(kind) {
     media = await makeSampleImage();
     voice = await synthDemoVoice();
-    if (kind === 'gif') {
-      const blob = await runGif();
-      const head = new Uint8Array(await blob.slice(0, 6).arrayBuffer());
-      return { ok: true, kind, size: blob.size, type: blob.type,
-               head: String.fromCharCode(...head) };
+    if (kind === 'livephoto') {
+      const out = await runLivePhoto();
+      const buf = new Uint8Array(await out.blob.arrayBuffer());
+      const parts = await parseLivePhoto(out.blob);
+      const mp4Head = parts.mp4
+        ? new TextDecoder('latin1').decode(new Uint8Array(await parts.mp4.slice(4, 8).arrayBuffer()))
+        : '';
+      return { ok: true, kind, size: out.blob.size, type: out.blob.type,
+               headHex: buf[0].toString(16).padStart(2, '0') + buf[1].toString(16).padStart(2, '0'),
+               hasXmp: new TextDecoder('latin1').decode(buf.subarray(0, 65536)).includes('MicroVideo'),
+               jpegSize: out.jpegSize, mp4Size: out.mp4Size,
+               parsedOffset: parts.offset, mp4Ftyp: mp4Head, duration: out.duration };
     }
     const out = await runVideo();
     return { ok: true, kind, size: out.blob.size, type: out.blob.type, duration: out.duration };

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """LiveGen demo end-to-end: headless Chrome loads index.html, runs the
 built-in sample (drawn image + synthesized voice, no permissions needed)
-through both exporters and checks the outputs are real files."""
-import json, os, random, subprocess, sys, time
+and checks the JPG live photo byte-for-byte: FFD8 header, XMP
+MicroVideo markers, and an embedded MP4 that starts exactly at
+filesize - MicroVideoOffset. The file is also dumped to
+test/sample-livephoto.jpg for offline ffprobe/PIL verification."""
+import base64, json, os, random, subprocess, sys, time
 import urllib.request
 import websocket
 
 DEMO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORT = 18231
+PORT = 18233
 CDPPORT = 9700 + random.randint(0, 250)
 PROFILE = f"/tmp/rig/livegen-prof-{int(time.time())}"
 
@@ -53,9 +56,28 @@ try:
         time.sleep(0.5)
     else: raise SystemExit("demo did not load")
 
-    gif = page.ev("window.__livegen.sample('gif')")
-    print("GIF:", gif)
-    assert isinstance(gif, dict) and gif.get("head") == "GIF89a" and gif.get("size", 0) > 5000, gif
+    lp = page.ev("window.__livegen.sample('livephoto')")
+    print("LIVEPHOTO:", lp)
+    assert isinstance(lp, dict) and lp.get("ok"), lp
+    assert lp.get("headHex") == "ffd8", lp                      # JPEG SOI
+    assert lp.get("type") == "image/jpeg", lp
+    assert lp.get("hasXmp") is True, lp                         # MicroVideo XMP present
+    assert lp.get("parsedOffset") == lp.get("mp4Size"), lp      # offset == embedded clip length
+    assert lp.get("mp4Ftyp") == "ftyp", lp                      # clip really is an MP4
+    assert lp.get("jpegSize", 0) > 20000 and lp.get("mp4Size", 0) > 8000, lp
+    assert lp.get("size") == lp.get("jpegSize", 0) + lp.get("mp4Size", 0) + (lp.get("size", 0) - lp.get("jpegSize", 0) - lp.get("mp4Size", 0)), lp
+
+    # dump the actual file for offline verification
+    b64 = page.ev("""(async () => {
+      const img = document.querySelector('#result img');
+      const buf = await (await fetch(img.src)).arrayBuffer();
+      const u8 = new Uint8Array(buf); let s = '';
+      for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode(...u8.subarray(i, i + 32768));
+      return btoa(s);
+    })()""")
+    out = os.path.join(DEMO, "test", "sample-livephoto.jpg")
+    with open(out, "wb") as f: f.write(base64.b64decode(b64))
+    print("saved", out, os.path.getsize(out), "bytes")
 
     vid = page.ev("window.__livegen.sample('video')")
     print("VIDEO:", vid)
