@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiveGen Demo — 图片 + 声音 → 动图 / 短视频（纯浏览器本地生成）</title>
+<style>
+  :root { --ink:#12211a; --mut:#5c6f66; --acc:#1a7a4a; --gold:#ffd84d; --line:#dde7e1; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color:var(--ink); background:#f4f8f5; }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 28px 18px 60px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  .sub { color: var(--mut); margin: 0 0 22px; line-height: 1.6; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; color:var(--acc); letter-spacing:.04em; }
+  label { display:block; font-size:13px; color:var(--mut); margin:10px 0 4px; }
+  input[type=text] { width:100%; padding:9px 11px; border:1px solid var(--line); border-radius:9px; font-size:15px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  button { border:1px solid var(--acc); background:#fff; color:var(--acc); padding:9px 16px; border-radius:999px; font-size:14px; cursor:pointer; }
+  button.primary { background:var(--acc); color:#fff; font-weight:600; }
+  button:disabled { opacity:.45; cursor:default; }
+  select { padding:8px; border:1px solid var(--line); border-radius:9px; }
+  .hint { font-size:12px; color:var(--mut); }
+  #status { min-height: 22px; font-size:14px; color:var(--acc); margin: 10px 0; }
+  #result video, #result img { width:min(360px, 80vw); border-radius:12px; display:block; }
+  #meta { font-size:13px; color:var(--mut); margin-top:8px; line-height:1.7; }
+  a.dl { display:inline-block; margin-top:8px; font-weight:600; color:var(--acc); }
+  code { background:#eef4f0; padding:1px 6px; border-radius:5px; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🎬 LiveGen Demo</h1>
+  <p class="sub">把一张<strong>图片</strong>（或一段视频）加上一段<strong>声音</strong>，在浏览器里<strong>本地</strong>生成
+  「能动、能出声」的实况短片，或一张动图 GIF —— 素材不上传服务器。
+  这是单词芽「图片说 / 实况」在生产环境跑了一年多的同款技术，抽成独立 Demo 供其他软件借鉴。
+  核心库在 <code>src/livegen.js</code>（零依赖），原理与最佳实践见 README。</p>
+
+  <div class="card">
+    <h2>1 · 背景</h2>
+    <div class="row">
+      <input type="file" id="bgfile" accept="image/*,video/*">
+      <button id="sample-bg">用示例图</button>
+      <span class="hint" id="bg-name">尚未选择（默认渐变背景）</span>
+    </div>
+    <label>标题</label>
+    <input type="text" id="title" value="apple">
+    <label>正文</label>
+    <input type="text" id="text" value="a round fruit with red or green skin — 苹果">
+  </div>
+
+  <div class="card">
+    <h2>2 · 声音（决定视频时长）</h2>
+    <div class="row">
+      <button id="mic">🎙 开始录音</button>
+      <input type="file" id="voicefile" accept="audio/*">
+      <button id="sample-voice">用示例音调</button>
+      <span class="hint" id="voice-name">尚未选择（点「用示例音调」可免授权体验）</span>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label style="margin:0">背景是视频时，它自带的声音：</label>
+      <select id="bedmode">
+        <option value="voice">仅人声（视频静音）</option>
+        <option value="mix" selected>混合（视频原声垫底 0.55）</option>
+        <option value="bed">视频原声（人声静音）</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3 · 生成</h2>
+    <div class="row">
+      <button class="primary" id="gen-video">🎬 生成视频（带声音）</button>
+      <button class="primary" id="gen-gif">🎞 生成动图 GIF（无声）</button>
+      <select id="size">
+        <option value="live" selected>实况档 480×640</option>
+        <option value="hd">高清档 720×960</option>
+      </select>
+    </div>
+    <div id="status"></div>
+    <div id="result"></div>
+    <div id="meta"></div>
+  </div>
+
+  <p class="hint">实现要点：帧函数 paint(t) 纯函数化 · Canvas.captureStream + WebAudio 混音 · MediaRecorder 700k/64k 码率档 ·
+  成品自检（音量/时长/体积）不合格不算成功 · 本地录不了时才走服务器兜底（本 Demo 未含服务器部分，README 有协议说明）。</p>
+</div>
+
+<script type="module">
+import { createScene, exportVideo, exportGif, computePeaks,
+         loadImageFile, loadVideoFile, decodeAudioFile, recordMic, synthDemoVoice } from './src/livegen.js';
+
+const $ = (id) => document.getElementById(id);
+const ac = new (window.AudioContext || window.webkitAudioContext)();
+let media = null;       // { kind, el, url }
+let voice = null;       // AudioBuffer
+let recorder = null;
+
+function scene() {
+  return createScene({ media, title: $('title').value, text: $('text').value, brand: 'LiveGen' });
+}
+function setStatus(s) { $('status').textContent = s; }
+function showResult(blob, kind, extra) {
+  const url = URL.createObjectURL(blob);
+  const box = $('result');
+  box.innerHTML = '';
+  if (kind === 'video') {
+    const v = document.createElement('video');
+    v.src = url; v.controls = true; v.loop = true; v.autoplay = true; v.muted = false;
+    box.appendChild(v);
+  } else {
+    const img = document.createElement('img');
+    img.src = url; img.alt = 'generated gif';
+    box.appendChild(img);
+  }
+  const a = document.createElement('a');
+  a.href = url; a.className = 'dl';
+  a.download = kind === 'video' ? 'livegen.mp4' : 'livegen.gif';
+  if (kind === 'video' && blob.type.includes('webm')) a.download = 'livegen.webm';
+  a.textContent = '⬇ 下载成品';
+  box.appendChild(a);
+  $('meta').innerHTML = extra;
+}
+
+$('bgfile').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  media = f.type.startsWith('video/') ? await loadVideoFile(f) : await loadImageFile(f);
+  $('bg-name').textContent = `${f.name}（${media.kind}）`;
+});
+$('sample-bg').addEventListener('click', async () => {
+  media = await makeSampleImage();
+  $('bg-name').textContent = '示例图（画布绘制）';
+});
+$('voicefile').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  voice = await decodeAudioFile(ac, f);
+  $('voice-name').textContent = `${f.name}（${voice.duration.toFixed(1)} 秒）`;
+});
+$('sample-voice').addEventListener('click', async () => {
+  voice = await synthDemoVoice();
+  $('voice-name').textContent = `示例音调（${voice.duration.toFixed(1)} 秒）`;
+});
+$('mic').addEventListener('click', async () => {
+  if (!recorder) {
+    recorder = recordMic(ac);
+    await recorder.start();
+    $('mic').textContent = '⏹ 停止录音';
+  } else {
+    voice = await recorder.stop();
+    recorder = null;
+    $('mic').textContent = '🎙 开始录音';
+    if (voice) $('voice-name').textContent = `我的录音（${voice.duration.toFixed(1)} 秒）`;
+  }
+});
+
+async function makeSampleImage() {
+  const cv = document.createElement('canvas');
+  cv.width = 1080; cv.height = 1440;
+  const c = cv.getContext('2d');
+  const g = c.createLinearGradient(0, 0, 1080, 1440);
+  g.addColorStop(0, '#fdf3d8'); g.addColorStop(1, '#f7b267');
+  c.fillStyle = g; c.fillRect(0, 0, 1080, 1440);
+  c.font = '560px system-ui, sans-serif';
+  c.textAlign = 'center';
+  c.fillText('🍎', 540, 900);
+  const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  await new Promise((r) => { img.onload = r; img.src = url; });
+  return { kind: 'image', el: img, url };
+}
+
+async function runVideo() {
+  if (!voice) { setStatus('先选一段声音（或点「用示例音调」）'); return; }
+  setStatus('生成视频中… 0%');
+  try {
+    const bed = media && media.kind === 'video' ? { el: media.el, mode: $('bedmode').value } : null;
+    const out = await exportVideo({ scene: scene(), voice, bed, size: $('size').value, audioCtx: ac,
+      onProgress: (p) => setStatus(`生成视频中… ${p}%`) });
+    setStatus('✅ 视频生成完成（本地生成，未上传）');
+    showResult(out.blob, 'video',
+      `类型 ${out.blob.type} · 大小 ${(out.blob.size / 1024).toFixed(0)} KB · 时长 ${out.duration.toFixed(1)} 秒 · 码率档 700k/64k`);
+    return out;
+  } catch (e) {
+    setStatus(`❌ 生成失败：${e.message}（reason=${e.reason || 'unknown'}）— 生产环境此时会走服务器兜底`);
+    throw e;
+  }
+}
+async function runGif() {
+  setStatus('生成动图中… 0%');
+  const dur = voice ? voice.duration : 3;
+  const peaks = voice ? computePeaks(voice) : null;
+  const blob = await exportGif({ scene: scene(), duration: dur, fps: 12, size: $('size').value, peaks,
+    onProgress: (p) => setStatus(`生成动图中… ${p}%`) });
+  setStatus('✅ 动图生成完成（本地生成，未上传）');
+  showResult(blob, 'gif', `类型 image/gif · 大小 ${(blob.size / 1024).toFixed(0)} KB · 时长 ${dur.toFixed(1)} 秒 · 12fps`);
+  return blob;
+}
+$('gen-video').addEventListener('click', () => runVideo().catch(() => {}));
+$('gen-gif').addEventListener('click', () => runGif().catch(() => {}));
+
+// Hooks for automated end-to-end checks (and for embedders to try).
+window.__livegen = {
+  async sample(kind) {
+    media = await makeSampleImage();
+    voice = await synthDemoVoice();
+    if (kind === 'gif') {
+      const blob = await runGif();
+      const head = new Uint8Array(await blob.slice(0, 6).arrayBuffer());
+      return { ok: true, kind, size: blob.size, type: blob.type,
+               head: String.fromCharCode(...head) };
+    }
+    const out = await runVideo();
+    return { ok: true, kind, size: out.blob.size, type: out.blob.type, duration: out.duration };
+  },
+};
+</script>
+</body>
+</html>
