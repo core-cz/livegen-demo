@@ -177,10 +177,10 @@ test/sample-livephoto.jpg  e2e 实测样本（可直接下载验证：看图软�
 
 ## 验证状态（2026-11-29 实测）
 
-- 端到端（无头 Chrome）：实况照片 338,219 字节 = JPEG 主体 92,527（1080×1440）+ 规范化 MP4 245,692（720×960）；Container 长度可读回且与视频长度一致。
+- 端到端（无头 Chrome）：实况照片 341,472 字节 = JPEG 主体 92,527（1080×1440）+ 规范化 MP4 248,945（720×960）；Container 长度可读回且与视频长度一致。
 - 字节级复核（与生成代码无关的脚本逐段走）：段顺序 APP1 Exif → APP1 XMP → APP0 JFIF → APP2 ICC → APP2 MPF → 图像数据，与剪映导出布局一致；JPEG 以 FFD9 收尾、与 MP4 零填充相接；EXIF 的 UserComment 与 MP4 的 LvMetaInfo 里是同一份 oplus JSON；视频 ftyp 已规范化（isom/iso2/编码/mp41）、moov 含 udta/meta(mdta)。
 - PIL 把整个文件当 JPEG 正常打开（1080×1440）；切出的 MP4 经 ffprobe 确认音视频双流。
-- 独立视频导出同轮通过：MP4、250,148 字节、时长 2.4 秒（hd 档）。
+- 独立视频导出同轮通过：MP4、269,731 字节、时长 2.4 秒（hd 档）。
 - 复跑：`python3 test/e2e.py`（需本机 Chrome + websocket-client，仅为测试脚本依赖，库本身零依赖）。
 
 ## License
