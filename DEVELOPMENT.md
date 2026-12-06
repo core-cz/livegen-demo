@@ -79,9 +79,9 @@ LICENSE                     MIT
 
 单文件演示页：三张卡片（1·背景 / 2·声音 / 3·生成）+ 状态行 `#status` + 结果区 `#result` + 元信息 `#meta`；底部 `<script type="module">` import 核心库并绑全部控件；末尾挂 `window.__livegen` 自动化钩子（§3.6）。样式为内联 CSS，无外部资源。
 
-### 2.4 `test/e2e.py` 结构
+### 2.4 `test/e2e.py` 结构（两层，见 §5.3）
 
-起本地 `http.server`（端口 18233）+ 无头 Chrome（CDP，随机端口 9700–9950、临时 profile 在 `/tmp/rig/`）→ 打开演示页等 `window.__livegen` 出现 → 调 `sample('livephoto')` 与 `sample('video')` 做断言（§5.3）→ 把页面里生成的实况照片回取落盘 `test/sample-livephoto.jpg` → 打印 `E2E-OK`。
+起本地 `http.server`（端口 18233）+ 无头 Chrome（CDP，随机端口 9700–9950、临时 profile 在 `/tmp/rig/`，带 fake 媒体设备参数供麦克风点测）→ 打开演示页等 `window.__livegen` 出现 → **第一层**对演示页控件逐个真实点击实测（§5.3 清单）→ **第二层**调 `sample('livephoto')` 与 `sample('video')` 做字节级断言 → 把页面里生成的实况照片回取落盘 `test/sample-livephoto.jpg` → 打印 `E2E-OK`。
 
 ---
 
@@ -143,7 +143,7 @@ LICENSE                     MIT
 
 ### 3.6 自动化钩子 `window.__livegen.sample(kind)`
 
-`kind='livephoto'|'video'`：自动备好示例图+示例音 → 调对应生成流程 → 返回 `{ok, kind, size, type, headHex, hasXmp, jpegSize, mp4Size, parsedOffset, mp4Ftyp, duration}` 供 e2e 断言。**改生成流程时必须保这个钩子的返回字段不被删**，e2e 依赖它。
+`kind='livephoto'|'video'`：自动备好示例图+示例音 → 调对应生成流程 → 返回 `{ok, kind, size, type, headHex, hasXmp, jpegSize, mp4Size, parsedOffset, mp4Ftyp, duration}` 供 e2e 断言。**改生成流程时必须保这个钩子的返回字段不被删**，e2e 依赖它。注意：钩子只供 e2e **第二层**字节断言；第一层面板点测走真实按钮点击（§5.3），不许图省事全走钩子——那等于绕过面板。
 
 ---
 
@@ -215,14 +215,17 @@ python3 -m http.server 8000   # 仓库根目录执行
 - 推送后验证：在线打开 https://core-cz.github.io/livegen-demo/ 确认新版生效（Pages 有短暂缓存延迟）；涉及 `src/*` 的改动还要验对应文件 URL 返回 200 且内容为新版。
 - **发版流程固定为**：改代码 → 本地 e2e 跑通（§5.3）→ 更新本文档 §3/§4/§6/§7 → 同一 commit 一起推 → 线上复核。四步缺一不可。
 
-### 5.3 测试
+### 5.3 测试（两层：先面板、后字节）
 
 ```bash
 python3 test/e2e.py   # 期望末行 E2E-OK
 ```
 
+**长期规矩（2026-12-06 负责人定）：测试先测面板。** 本项目的「面板」就是演示页 `index.html` 本身——负责人/用户只能操作它。面板上的控件点了不生效、设置改了行为不变，一律定性为 Bug 必修，不许用绕过界面的方式（直调库函数、改底层）代替面板验收。故 e2e 分两层，**第一层不过不许看第二层**：
+
+- **第一层 · 面板点测**（真实 DOM 点击，逐项）：① 无声音时点「生成 JPG 实况照片」→ 状态行必须提示先选声音（守卫）；② 「用示例图」→ 背景名更新；标题框改值读回；③ 「用示例音调」→ 声音名更新为成功形态；④ 混音下拉改值读回；⑤ **档位下拉改到 live → 点「生成视频」→ 结果 meta 必须显示「档位 live」**（设置改值→行为随之变的实证）、结果区出现 video、下载名为 livegen.mp4；⑥ 档位改 hd → 点「生成 JPG 实况照片」→ meta 显示封面/内嵌分解、结果区出现 img、下载名为 livegen-livephoto.jpg；⑦ 点结果区「▶ 播放内嵌的实况视频」→ 必须切出 video 元素；⑧ 麦克风钮（fake 媒体设备）：点开变「停止录音」、再点后声音名变「我的录音（…）」；
+- **第二层 · 字节级断言**（经 §3.6 钩子）：成品头 `ffd8`、type=image/jpeg、XMP 含 GCamera:MotionPhoto、`parsedOffset == mp4Size`（Container 长度与文件尾一致）、切出 MP4 头为 `ftyp`、jpegSize>20000 且 mp4Size>8000、视频导出 size>8000 且时长 2.0–3.0s；
 - 依赖（仅测试脚本，库本身零依赖）：本机 Chrome（脚本内写死路径 `~/workspace/chrome-cft/chrome-linux64/chrome`，换环境改此路径）、Python 包 `websocket-client`（本机系统 python3 没有此包，用 `~/workspace/tools-venv/bin/python test/e2e.py` 跑，2026-12-06 实测 E2E-OK）；
-- 断言清单：成品头 `ffd8`、type=image/jpeg、XMP 含 GCamera:MotionPhoto、`parsedOffset == mp4Size`（Container 长度与文件尾一致）、切出 MP4 头为 `ftyp`、jpegSize>20000 且 mp4Size>8000、视频导出 size>8000 且时长 2.0–3.0s；
 - e2e 会**覆盖写** `test/sample-livephoto.jpg`（oplus videoId 随机，每跑字节都不同）——推仓时若样本无实质变化可 `git checkout` 还原它，避免无意义的大文件变更；
 - 离线复核样本：PIL 当 JPEG 打开应为 1080×1440；按 XMP 长度切尾段用 ffprobe 应见音视频双流。
 
@@ -243,6 +246,7 @@ python3 test/e2e.py   # 期望末行 E2E-OK
 7. **演示页已知小缺口**（不影响库本身，修时注意别扩大）：① 文件/解码加载失败未做页面级兜底提示；② 录音钮在授权被拒时文案状态可能不一致；③ 结果区 object URL 未 revoke。修这三处要同步更新 §3.1 对应行。
 8. **本地底本纪律**：本仓曾出现本地目录停在旧 HEAD + 未提交改动、与远端脱节的情况。动手前先 `git fetch` 对齐 `origin/main` 再改（§5.2）。
 9. **e2e 环境坑**：Chrome profile 在 `/tmp/rig/`，连续跑多套测试套件会撑满 /tmp（512MB tmpfs），症状是下载 0 字节、比对全 DIFF 的假象；跑前清理旧 profile。
+10. **点测轮询的假阳性坑（2026-12-06 实证）**：面板点测里等某个状态文本出现时，等待串绝不能是控件**初始提示文案里就有的词**——e2e 第一版等声音名出现「示例音调」，而初始提示「尚未选择（点「用示例音调」…）」里就有这个词，轮询瞬间假通过、抢在异步合成完成前点了生成钮，撞上无声音守卫、误报成面板故障。等成功形态的完整串（如「示例音调（」）才对。推广：任何「等状态变化」的断言都要先确认初始状态不含目标串。
 
 ---
 
@@ -250,7 +254,8 @@ python3 test/e2e.py   # 期望末行 E2E-OK
 
 > 格式：日期 · commit · 改了什么 / 为什么 / 验证结果。新版追加在最上方。
 
-- **2026-12-06 · （文档版，随本次推送）**：按负责人 2026-12-06「每项目必有开发文档、每版同批更新」总规矩补建本 `DEVELOPMENT.md`（此前只有 README，缺按钮级逻辑与运维/变更记录）；README 文件结构补一行指向本文档。顺带把本地目录从旧 HEAD 对齐到远端 c41d366（此前本地底本脱节，见 §6.8）。无代码改动，库行为不变。验证：推送前本地 e2e 复跑 `E2E-OK`（实况 252,384 字节 = JPEG 92,527 + MP4 159,857，jpegSize 与定版数字一致；样本文件按 §5.3 约定还原未随本次提交变更）。
+- **2026-12-06 · （测试版，随本次推送）**：按负责人 2026-12-06「测试先测面板」总规矩给 `test/e2e.py` 加**第一层面板点测**（真实 DOM 点击：无声音守卫、示例图/示例音按钮、标题与两下拉改值读回、档位 live 生成视频并验 meta 显示「档位 live」、档位 hd 生成实况并点结果区播放钮切出内嵌视频、麦克风钮 fake 设备起停），原字节级断言降为第二层；本文档 §2.4/§5.3 同步改两层口径、§6 增第 10 条（轮询假阳性坑）。库代码与演示页未改。验证：e2e 全绿 `E2E-OK`——面板层 PANEL guard/inputs/video/livephoto/mic 五项全过（视频 meta「档位 live · 146 KB · 2.4 秒」；实况 meta「358 KB = 封面 92 KB + 内嵌 MP4 266 KB」），第二层字节断言全过；样本文件按 §5.3 约定还原未随本次提交变更。
+- **2026-12-06 · 18dd3e89（文档版）**：按负责人 2026-12-06「每项目必有开发文档、每版同批更新」总规矩补建本 `DEVELOPMENT.md`（此前只有 README，缺按钮级逻辑与运维/变更记录）；README 文件结构补一行指向本文档。顺带把本地目录从旧 HEAD 对齐到远端 c41d366（此前本地底本脱节，见 §6.8）。无代码改动，库行为不变。验证：推送前本地 e2e 复跑 `E2E-OK`（实况 252,384 字节 = JPEG 92,527 + MP4 159,857，jpegSize 与定版数字一致；样本文件按 §5.3 约定还原未随本次提交变更）。
 - **2026-11-29 · c41d366**：把 README/样本的验证数字与已提交样本对齐（341,472 字节 = JPEG 92,527 + MP4 248,945）。验证：段顺序/偏移/双流复核一致；Pages 已生效。
 - **2026-11-29 · 56bb634**：**打包器换成单词芽生产版 web-76 逐行移植**（新增 `src/motion-photo.js`：EXIF oplus JSON + GCamera/OpCamera/Container XMP + MPF + ftyp 规范化 + moov 注入 udta/meta），修第一版简化打包「安卓相册不认」的定版错误。验证：e2e 全过（见上条数字）；**负责人真机实证：v2 样本（生产版打包 + 内嵌视频转 H.264/AAC）存入其安卓手机相册已能认出实况——格式定案闭环**（2026-11-29 12:00 确认）。
 - **2026-11-29 · 766650d**：页面标题改为 JPG 实况照片口径（去掉 GIF 表述残留）。
